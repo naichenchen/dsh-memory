@@ -1,0 +1,42 @@
+{
+  "name": "@local/dsh-memory",
+  "version": "0.4.0",
+  "description": "长期记忆看板——星系/清单/时间三视图，跨会话记住偏好、规则与踩过的坑",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./*.md": "./*.md"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-workspace-files"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/naichenchen/dsh-memory.git"
+  },
+  "homepage": "https://github.com/naichenchen/dsh-memory#readme",
+  "bugs": {
+    "url": "https://github.com/naichenchen/dsh-memory/issues"
+  }
+}
