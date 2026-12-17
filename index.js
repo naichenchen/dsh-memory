@@ -1,10 +1,10 @@
 /**
- * dsh-memory — 记忆层（四层架构 · 完整版）
+ * dsh-memory — 记忆层（四层架构）
  *
- * 存储层：~/.dsh/.dsh-memory/（全局）+ <project>/.dsh-memory/（项目）  → 项 7
- * 写入层：memory 工具 + 写前 guard + 批量原子                      → 项 1
- * 注入层：索引注入（变化才重发 + 超限截断）                        → 项 4、5
- * 规则执行层：硬规则尾注入 + 自查审计 + 向量检索（bigram）          → 项 2、10
+ * 存储层：~/.dsh/.dsh-memory/（全局）+ <project>/.dsh-memory/（项目）
+ * 写入层：memory 工具 + 写前 guard + 批量原子
+ * 注入层：索引注入（变化才重发 + 超限截断）
+ * 规则执行层：硬规则尾注入 + 自查审计 + 向量检索（bigram）
  */
 
 import { promises as fs, readFileSync, existsSync, appendFileSync } from 'node:fs';
@@ -33,7 +33,7 @@ const MAX_NOTE_BYTES = 12 * 1024;
 const SECTION_ORDER = 9500;
 const CONTEXT_ORDER = 300;
 
-/* ══════════ 路径解析（项 7：全局 + 项目双库）══════════ */
+/* ══════════ 路径解析（全局 + 项目双库）══════════ */
 
 /** 所有库根：全局 + 传入的项目根 */
 function resolveRoots(projectRoot) {
@@ -250,7 +250,7 @@ function slugify(s) {
     .slice(0, 60) || 'note';
 }
 
-/* ══════ 安全：入参校验（2026-11-25 审计后加） ══════ */
+/* ══════ 安全：入参校验 ══════ */
 
 /**
  * id 必须是 notes/ 下的单个 .md 文件名。
@@ -590,7 +590,7 @@ function removeFromIndex(idx, file) {
   return result.join('\n');
 }
 
-/* ══════════ 项 10：向量检索（中文 bigram + IDF）══════════ */
+/* ══════════ 向量检索（中文 bigram + IDF）══════════ */
 
 /**
  * 同义词表：口语 → 标准词
@@ -664,7 +664,7 @@ const SYNONYMS = {
   '备份': ['备份', '存档'],
   '存哪': ['路径', '位置'],
   '找不到文件': ['路径', '位置'],
-  // ── 2026-11-25 补：按召回回归测试的失败案例补充（口语 → 库里术语）──
+  // ── 按召回测试的案例补充（口语 → 库里术语）──
   '自动审核': ['auto', 'review', '评审'],
   '审核': ['auto', 'review', '评审'],
   '欠费': ['quota', '429', '余额'],
@@ -948,11 +948,11 @@ function logErr(where, e) {
 const GLOBAL = pathsOf(GLOBAL_ROOT);
   ensureDirs(GLOBAL).catch(() => {});
 
-  /* ── 项 4：索引注入缓存 ── */
+  /* ── 索引注入缓存 ── */
   let lastIndexText = null;
   let lastIndexSent = '';
 
-  /* ── 项 1：写前 guard（同时拦两个库）── */
+  /* ── 写前 guard（同时拦两个库）── */
   ctx.tools.guard((exec) => {
     if (exec.name !== 'write' && exec.name !== 'edit') return undefined;
     const fp = exec.arguments?.file_path || exec.arguments?.path || '';
@@ -1208,7 +1208,7 @@ ${content}
           schedulePanelSync('add');
           invalidateSearchIndex();
 
-          // 项 10：增量更新向量
+          // 增量更新向量
           // 坑：loadVectors 返回 { vectors, idf, n } 包装对象，不能直接当向量表用，
           // 否则 Object.fromEntries 拿到普通对象会抛 "object is not iterable"，add 半失败
           const store = await loadVectors(target) || { vectors: {}, idf: {}, n: 0 };
@@ -1544,7 +1544,7 @@ ${content}
           return { ok: true, count: all.length, results: lines.join('\n'), gap: 'none', scope };
         }
 
-        /* ── 项 10：语义检索 ── */
+        /* ── 语义检索 ── */
         if (action === 'recall') {
           const { query, limit = 10 } = params;
           if (!query) return { ok: false, error: 'recall 需要 query' };
@@ -1599,7 +1599,7 @@ ${content}
           };
         }
 
-        /* ── 项 1：批量原子 ── */
+        /* ── 批量原子 ── */
         if (action === 'batch') {
           const { operations } = params;
           if (!Array.isArray(operations) || !operations.length) {
@@ -1976,7 +1976,7 @@ ${content}
     },
   });
 
-  // 索引注入（项 4：变化才重发；项 5：超限截断）
+  // 索引注入（变化才重发；超限截断）
   ctx.systemPrompt.context({
     name: 'memory:index',
     order: CONTEXT_ORDER,
@@ -1989,7 +1989,7 @@ ${content}
 
         const idx = await fs.readFile(GLOBAL.index, 'utf8');
 
-        // 项 4：内容没变就不重发
+        // 内容没变就不重发
         if (idx === lastIndexText) {
           recordInject(idx);          /* 缓存命中 = 也被看到了，必须计数 */
           /* 浅层缓冲每轮现拼，不能跟着索引缓存走 */
@@ -2010,7 +2010,7 @@ ${content}
           .join('\n')
           .trim();
 
-        // 项 5：超限只注入到上限
+        // 超限只注入到上限
         let note = '';
         const bytes = Buffer.byteLength(body, 'utf8');
         if (bytes > MAX_INDEX_BYTES) {
@@ -2049,7 +2049,7 @@ ${content}
     },
   });
 
-  /* ── 项 2：自查审计 ── */
+  /* ── 自查审计 ── */
   // 从 session/event 抓助手消息，回合关闭时结算
   const turnText = new Map(); // sessionId -> 本条回合助手文本
 
