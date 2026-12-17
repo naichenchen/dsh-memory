@@ -36,6 +36,9 @@ const ARCHIVE_MODE = args.includes('--archive');
    get 读全文  = 2.0  —— 最强烈的信号，说明要用它 */
 const W_INJECT = 0.1, W_SEARCH = 1.0, W_GET = 2.0;
 const usageCount = new Map();
+/* 「真实检索命中」单独记：只算 usage.jsonl 的 search/get，不算注入。
+   冷区判据用它（命中 0）——注入把每个条目都刷成几百次，拿注入判冷区没人合格。 */
+const searchHits = new Map();
 
 const INJECT = join(ROOT, 'usage-inject.json');
 if (existsSync(INJECT)) {
@@ -59,7 +62,7 @@ if (existsSync(USAGE)) {
       try {
         const o = JSON.parse(l);
         const w = o.action === 'get' ? W_GET : W_SEARCH;
-      for (const f of (o.hits || [])) usageCount.set(f, (usageCount.get(f) || 0) + w);
+      for (const f of (o.hits || [])) { usageCount.set(f, (usageCount.get(f) || 0) + w); searchHits.set(f, (searchHits.get(f) || 0) + 1); }
       } catch {}
     }
     console.log('usage 记录: ' + lines.length + ' 条, 覆盖 ' + usageCount.size + ' 个文件');
@@ -128,6 +131,16 @@ const soonExpire = rows.filter((r) => r.expires && r.expires >= nowDate &&
 const byImp = {};
 for (const r of rows) byImp[r.imp] = (byImp[r.imp] || 0) + 1;
 
+/* ── 冷区自动降级：
+   索引快满的解法：不重要的从索引摘掉、仍可 search 找回（冷区），不是删。
+   条件：normal/minor · 真实检索命中 0 · 30 天没更新 · 还在索引里。
+   只收 normal/minor：high 是教训/铁律，30 天没查 != 不重要，不动。 */
+const COLD_DAYS = 30;
+const INDEX_FILE = join(ROOT, 'MEMORY.md');
+const indexText = existsSync(INDEX_FILE) ? readFileSync(INDEX_FILE, 'utf8') : '';
+const inIndex = (f) => indexText.includes('(notes/' + f + ')') || indexText.includes('(' + f + ')');
+const coldInIndex = rows.filter((r) => (r.imp === 'normal' || r.imp === 'minor') && (searchHits.get(r.f) || 0) === 0 && r.days > COLD_DAYS && inIndex(r.f));
+
 console.log('');
 console.log('=== 遗忘评估 ===');
 console.log('总记忆: ' + rows.length);
@@ -153,6 +166,13 @@ archive.slice(0, 15).forEach((r) => {
   console.log('  [' + r.imp + '] ' + r.name.slice(0, 34) + '  (' + r.days + '天未更新, 分数' + r.score.toFixed(3) + ')');
 });
 if (archive.length > 15) console.log('  …还有 ' + (archive.length - 15) + ' 条');
+
+console.log('');
+console.log('=== 冷区候选（normal/minor · ' + COLD_DAYS + ' 天没被检索 · 仍在索引）: ' + coldInIndex.length + ' 条 ===');
+coldInIndex.slice(0, 15).forEach((r) => {
+  console.log('  [' + r.imp + '] ' + r.name.slice(0, 34) + '  (' + r.days + '天, 0 命中)');
+});
+if (coldInIndex.length > 15) console.log('  …还有 ' + (coldInIndex.length - 15) + ' 条');
 
 console.log('');
 console.log('=== 最新/最活跃（分数最高 5 条）===');
@@ -187,6 +207,20 @@ if (ARCHIVE_MODE && archive.length) {
   console.log('✅ 归档 ' + n + ' 条（移到 archive/，索引需重建）');
 }
 
-if (!APPLY && !ARCHIVE_MODE) {
-  console.log('\n（仅报告。加 --apply 降级，--archive 归档）');
+const COLD_MODE = args.includes('--cold');
+if (COLD_MODE && coldInIndex.length) {
+  /* 从索引摘掉指定条目（笔记留在 notes/，仍可 search 找回） */
+  let idxText = readFileSync(INDEX_FILE, 'utf8');
+  let n = 0;
+  for (const r of coldInIndex) {
+    const before = idxText.split('\n').length;
+    idxText = idxText.split('\n').filter((line) => !line.includes(r.f)).join('\n');
+    if (idxText.split('\n').length < before) n++;
+  }
+  writeFileSync(INDEX_FILE, idxText, 'utf8');
+  console.log('✅ 冷区 ' + n + ' 条（已从索引摘掉，笔记留在 notes/，仍可 search）');
+}
+
+if (!APPLY && !ARCHIVE_MODE && !COLD_MODE) {
+  console.log('\n（仅报告。加 --apply 降级，--archive 归档，--cold 从索引摘掉冷区）');
 }

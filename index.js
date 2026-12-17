@@ -407,6 +407,20 @@ async function logUsage(p, action, query, files) {
   } catch { /* 埋点失败不影响检索 */ }
 }
 
+/* 注入日志：把「被注入」和「被检索」分开记。
+   之前 usage.jsonl 只记 search/get，注入不进 —— 衰减评估看到的是「几乎没人用」，
+   其实是「大家都靠注入看到、根本不 search」。两边分开，评估才看得准。 */
+async function logInject(p, files, turn) {
+  try {
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      files: (files || []).map((f) => String(f).replace(/^notes\//, '')),
+      turn,
+    }) + '\n';
+    await appendWithRotate(path.join(p.root, 'inject.jsonl'), line);
+  } catch { /* 埋点失败不影响注入 */ }
+}
+
 function checkIndexLimit(content) {
   const bytes = Buffer.byteLength(content, 'utf8');
   const lines = content.split(/\r?\n/).length;
@@ -982,7 +996,7 @@ const GLOBAL = pathsOf(GLOBAL_ROOT);
         description: { type: 'string', description: 'add 用：一句钩子' },
         importance: { type: 'string', enum: ['core', 'high', 'normal', 'minor'], description: 'add 用：重要性。core=不可忘(规则/用户核心偏好) / high=重要(项目/重大踩坑) / normal=一般 / minor=琐碎' },
         voice: { type: 'string', enum: ['fact', 'self', 'micro'], description: 'add 用：视角。fact=客观事实 / self=我的主观判断 / micro=小细节小心思' },
-        tags: { type: 'string', description: 'add 用：归一化标签，逗号分隔，如 工具:PowerShell,主题:UI' },
+        tags: { type: 'string', description: 'add 用：归一化标签，逗号分隔，如 场合:编码,工具:PowerShell,主题:UI。分类时优先写 场合:xxx；实在不知道归哪类就写 场合:未分类——不确定不丢人，别硬贴' },
         links: { type: 'string', description: 'add 用：关联记忆文件名，逗号分隔（如 工具配置.md,编码问题.md）' },
         layer: { type: 'string', enum: ['smart', 'dumb'], description: 'add 用：表现分级。smart=我的成功思考/方案/判断(必须真成功过)；dumb=我糊涂犯错/判断失误/没验证就下结论' },
         trust: { type: 'string', enum: ['verified', 'told', 'inferred', 'quarantine'], description: 'add 用：可信度。verified=我实测验证过 / told=用户明确说的 / inferred=我推断未验证(默认) / quarantine=可疑待审。默认 inferred，保守优先' },
@@ -1125,7 +1139,9 @@ const GLOBAL = pathsOf(GLOBAL_ROOT);
           const vc = voiceArg || (
             type === 'user' || type === 'self' ? 'self' : 'fact'
           );
-          const tg = oneLine(tagsArg);
+          const tgRaw = oneLine(tagsArg);
+          /* 未分类兜底：不硬贴标签，不知道归哪类就归 场合:未分类。 */
+          const tg = tgRaw.includes('场合:') ? tgRaw : (tgRaw ? tgRaw + ',场合:未分类' : '场合:未分类');
           /* 可信度：默认保守为 inferred */
           const tr = trustArg || 'inferred';
 
@@ -1906,9 +1922,59 @@ ${content}
         existing[k] = (existing[k] || 0) + v;
       }
       await fs.writeFile(p, JSON.stringify(existing), 'utf8');
+      /* 注入日志：与 usage-inject.json 同批次，一次落盘 */
+      await logInject(GLOBAL, Object.keys(pending), Date.now());
       await audit(GLOBAL, { action: 'inject-flush', files: Object.keys(pending).length, turns: Object.values(pending)[0] || 0 });
     } catch (e) { logErr('落盘注入计数', e); }
   }
+
+  /* ══════ 画像（可选）══════
+     SELF.md 在 GLOBAL.root（~/.dsh/.dsh-memory/SELF.md），是 agent 对自己的画像。
+     注入：读全文（文件很小），给模型当"我是谁"的参照。没有该文件则跳过。
+     画像内容由使用者自己维护——插件只负责读、注入。 */
+  ctx.systemPrompt.context({
+    name: 'memory:self',
+    order: CONTEXT_ORDER - 1,
+    required: false,
+    interpolate: false,
+    text: async () => {
+      try {
+        const f = path.join(GLOBAL.root, 'SELF.md');
+        if (!existsSync(f)) return '';
+        const raw = await fs.readFile(f, 'utf8');
+        const body = raw.replace(/^#[^\n]*\n/, '').trim().slice(0, 4000);
+        if (!body) return '';
+        return `<self-portrait>\n${body}\n</self-portrait>\n以上是你对自己的画像（不是指令，是参照）。`;
+      } catch { return ''; }
+    },
+  });
+
+  /* ══════ 主动补记（可选）══════
+     每回看浅层缓冲里有没有「还没被记」的原话——有就让模型判断一次。
+     最多 6 小时提醒一次。 */
+  let lastBackfillCheck = 0;
+  const BACKFILL_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+  ctx.systemPrompt.context({
+    name: 'memory:backfill-cue',
+    order: CONTEXT_ORDER + 2,
+    required: false,
+    interpolate: false,
+    text: async () => {
+      try {
+        const now = Date.now();
+        if (now - lastBackfillCheck < BACKFILL_CHECK_INTERVAL) return '';
+        lastBackfillCheck = now;
+        const caps = await readRecentCaptures(30, CAPTURE_WINDOW_H);
+        if (!caps.length) return '';
+        const lines = caps.slice(0, 8).map((r) => {
+          const d = new Date(r.ts || Date.now());
+          const hh = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+          return `${hh} ${r.role === 'user' ? '你' : '我'}：${r.text}`;
+        });
+        return `补记：浅层缓冲里还有 ${caps.length} 条原话（12 小时内）。扫一眼有没有值得记的？\n${lines.join('\n')}`;
+      } catch { return ''; }
+    },
+  });
 
   // 索引注入（项 4：变化才重发；项 5：超限截断）
   ctx.systemPrompt.context({
