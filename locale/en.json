@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Memory",
+    "description": "Layered memory and cross-session continuity: resident index, category snapshots, session ledger, topic progress, summary index, profiles and recent conversation; search, optional mirror and board",
+    "detail": "README.md"
+  }
+}

@@ -1,0 +1,11 @@
+# Local runtime data and credentials (not part of the plugin).
+.dsh-memory/
+*.jsonl
+*.log
+*.bak
+*.tmp
+.env
+.env.*
+.dsh-memory-mirror.json
+package-lock.json
+pnpm-lock.yaml

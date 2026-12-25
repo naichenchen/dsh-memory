@@ -1,0 +1,44 @@
+{
+  "name": "@local/dsh-memory",
+  "version": "0.4.0",
+  "description": "DeepSeek Harness 长期记忆插件：分层索引与按需检索，接续会话、话题、摘要与画像，附可选外置镜像和记忆看板",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./*.md": "./*.md"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "README.md",
+    "CHANGELOG.md",
+    "memory-tools"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-workspace-files"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/naichenchen/dsh-memory.git"
+  },
+  "homepage": "https://github.com/naichenchen/dsh-memory#readme",
+  "bugs": {
+    "url": "https://github.com/naichenchen/dsh-memory/issues"
+  }
+}
