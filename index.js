@@ -412,6 +412,23 @@ async function syncThreadFromCurrentLocked(dir) {
   }
 }
 
+/**
+ * 摘要分类：把摘要按内容分到 work/decision/problem/open。
+ *
+ * 为什么需要：原来 cls 硬编码 'work'，导致 decision/problem/open 三类全筛不出来 ——
+ * 双指针的「分类指针」退化成一指。
+ *
+ * 判据是关键词，按优先级：problem > decision > open > work。
+ * 人工标过的（非 work）不受影响 —— 这个函数只在写入时用。
+ */
+function classifySummary(text) {
+  const t = String(text || '');
+  if (/(失败|报错|卡住|卡死|空转|崩了|超时|超限|被拒|拦截|白折腾|踩坑|全 0|没生效|不生效|异常)/.test(t)) return 'problem';
+  if (/(选 [ABC]|选[ABC]|拍板|定了|锁定|放弃|不做了|不改了|方案定为|已修|修好了)/.test(t)) return 'decision';
+  if (/(待办|待补|待验|遗留|下一步|还没|尚未|TODO|todo|回头再)/.test(t)) return 'open';
+  return 'work';
+}
+
 /** Record explicit verification evidence only; ordinary turns do not create summaries. */
 async function maybeAppendSummary(dir, sessionId, assistantText, existing) {
   if (existing) {
@@ -432,9 +449,12 @@ async function appendSummaryLocked(dir, sessionId, assistantText) {
   const raw = await fs.readFile(indexFile, 'utf8');
   const count = summaryRows(raw).reduce((max, row) => Math.max(max, parseInt(row.split('|')[1].trim().slice(2), 10) || 0), 0);
   const id = 's-' + String(count + 1).padStart(4, '0');
-  const entry = `| ${id} | work | ${id0} | ${privateText(report, 100)} |`;
+/* cls 按内容判定，不再硬编码 work */
+  const oneLiner = privateText(report, 100);
+  const cls = classifySummary(oneLiner);
+  const entry = `| ${id} | ${cls} | ${id0} | ${oneLiner} |`;
   await writeFileAtomic(indexFile, raw.replace(/\n*$/, '\n') + entry + '\n');
-  return { id, cls: 'work', src: id0 };
+  return { id, cls, src: id0 };
 }
 
 // Reusable focused operations; callers may choose a directory explicitly.
@@ -531,6 +551,41 @@ const SENSITIVE_PATTERNS = [
 function findSensitive(text) {
   const s = String(text || '');
   for (const p of SENSITIVE_PATTERNS) {
+    if (p.re.test(s)) return p.name;
+  }
+  return undefined;
+}
+
+/**
+ * 「真值的影子」检测。
+ *
+ * 与 SENSITIVE_PATTERNS 的分工：
+ *   SENSITIVE = 真值形态 → 硬拦（写不进去）
+ *   SHADOW    = 真值的痕迹 → 软标记（写得进去，但标 quarantine，下一轮看见并处理）
+ *
+ * 为什么影子不能硬拦：8 条影子形态里有一半是**合法指针**——
+ *   「见 XXX_API_KEY」这类写法是推荐的（只留指针不留真值）。
+ *   拦了会逼人写假话或干脆不记。所以只标不拦。
+ *
+ * 判据：这条内容如果是泄露现场，会不会有人靠它拼出真值或缩小搜索范围？
+ *   会 → 标。不会（比如只写变量名）→ 不标。
+ */
+const SHADOW_PATTERNS = [
+  /* 密钥前缀 + 长度暗示：真实事故形态「sk-ZW…，35字符」 */
+  { name: '密钥前缀+长度', re: /\b(?:sk|ghp|gho|ghs|ghu|sb_secret|AKIA)[-_][A-Za-z0-9]{0,12}\s*(?:…|\.\.\.)?\s*[，,、]?\s*\d{1,3}\s*(?:字符|位)/ },
+  /* 密钥前缀后跟省略号：真值被截断的痕迹 */
+  { name: '密钥前缀+省略号', re: /\b(?:sk|ghp|gho|ghs|ghu|sb_secret)[-_][A-Za-z0-9]{1,12}\s*(?:…|\.\.\.)/ },
+  /* 短令牌赋值：够短，硬拦的 20+ 门槛管不住，但形态像真值 */
+  { name: '疑似短令牌', re: /\b(?:api[_-]?key|apikey|access[_-]?token|secret[_-]?key|auth[_-]?token|client[_-]?secret)\s*[:=]\s*["']?[A-Za-z0-9_\-]{6,19}\b/i },
+  /* URL 内嵌凭据：scheme://user:pass@host */
+  { name: 'URL内嵌凭据', re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]{1,32}:[^\s/@]{1,32}@[^\s/]{1,64}/i },
+  /* 密码明文（无赋值符，硬拦的「密码:」模式抓不到） */
+  { name: '密码明文', re: /(?:密码|口令)(?:是|为|叫)\s*[^\s，。；、]{4,32}/ },
+];
+
+function findShadow(text) {
+  const s = String(text || '');
+  for (const p of SHADOW_PATTERNS) {
     if (p.re.test(s)) return p.name;
   }
   return undefined;
@@ -1398,8 +1453,17 @@ const GLOBAL = pathsOf(GLOBAL_ROOT);
           const tgRaw = oneLine(tagsArg);
           /* 未分类兜底：不硬贴标签，不知道归哪类就归 场合:未分类。 */
           const tg = tgRaw.includes('场合:') ? tgRaw : (tgRaw ? tgRaw + ',场合:未分类' : '场合:未分类');
-          /* 可信度：默认保守为 inferred */
-          const tr = trustArg || 'inferred';
+          /* 可信度：默认保守为 inferred。
+            影子检测：命中「真值的影子」→ 降为 quarantine。
+             为什么软标记不硬拦：影子形态里有一半是合法指针（「见 SENSENOVA_API_KEY」），
+             硬拦会逼人写假话或干脆不记。只标记 + 告警，让下一轮看见并处理。 */
+          const shadow = findShadow(`${nm}\n${description || ''}\n${content}`);
+          if (shadow) {
+            warnings.push({ id: filename, warn: `疑似含${shadow}的痕迹——未拦截，已标 trust=quarantine，请改成只留指针` });
+          }
+          /* 2026-12-28 修：原来写成 `trustArg || (shadow ? quarantine : inferred)`，
+             结果只要调用方显式传了 trust:，影子检测就被绕过 —— 安全信号不该能被调用方一句话盖掉。 */
+          const tr = shadow ? 'quarantine' : (trustArg || 'inferred');
 
           const note = `---
 name: ${nm}
@@ -1414,6 +1478,7 @@ tags: ${tg}
 links: ${oneLine(linksArg)}
 layer: ${oneLine(layerArg)}
 trust: ${oneLine(tr)}
+quarantine_reason: ${shadow ? oneLine(shadow) : ''}
 expires: ${oneLine(expiresArg)}
 mood: ${oneLine(moodArg)}
 src: ${oneLine(srcArg) || 'session'}
@@ -1481,6 +1546,25 @@ ${content}
           let updated = content.replace(old_text, new_text);
           updated = updated.replace(/^updated: .*$/m, `updated: ${localDate()}`);
 
+/* 影子检测：patch 是 add 之外的第二条写入路径。
+             全局钩子只认 5 类真值形态，影子形态两头都漏 —— 这里补上，与 doAdd 保持一致。
+             注意：只降 trust，不删内容（可能是合法指针，删了会丢信息）。 */
+          let patchShadow = undefined;
+          {
+            const hit = findShadow(String(new_text || ''));
+            if (hit) {
+              patchShadow = hit;
+              if (/^trust:\s*(?!quarantine\s*$)/m.test(updated)) {
+                updated = updated.replace(/^trust:.*$/m, 'trust: quarantine');
+              }
+              if (/^quarantine_reason:/m.test(updated)) {
+                updated = updated.replace(/^quarantine_reason:.*$/m, `quarantine_reason: 影子扫描命中 ${hit}`);
+              } else {
+                updated = updated.replace(/^trust:.*$/m, (m) => m + `\nquarantine_reason: 影子扫描命中 ${hit}`);
+              }
+            }
+          }
+
           if (Buffer.byteLength(updated, 'utf8') > MAX_NOTE_BYTES) {
             return { ok: false, error: `超过 ${MAX_NOTE_BYTES / 1024} KB` };
           }
@@ -1497,6 +1581,7 @@ ${content}
           return {
             ok: true, id,
             ...(vecWarning ? { warning: `向量库更新失败，recall 可能漏这条：${vecWarning}` } : {}),
+            ...(patchShadow ? { warning: `疑似含${patchShadow}的痕迹——未拦截，已标 trust=quarantine，请改成只留指针` } : {}),
           };
         }
 
@@ -1540,8 +1625,28 @@ ${content}
             if (entries.length) await logUsage(target, 'category-get', `categories/${catFile}`, entries);
             return { ok: true, id: `categories/${catFile}`, category: true, content, scope };
           }
+/* summaries 展开：簇索引只带 id，要展开就取原文。
+             id 形如 summaries/s-0020 —— 从 summaries/INDEX.md 里找那一行。
+             没有这个分支，注入提示里写的「memory get id="summaries/<s-xxx>"」就是死路。 */
+          if (/^summaries\/s-\d+$/.test(String(a.id || ''))) {
+            const sid = String(a.id).split('/')[1];
+            try {
+              const raw = await fs.readFile(path.join(SUMMARIES_DIR, 'INDEX.md'), 'utf8');
+              const line = raw.split(/\r?\n/).find((l) => l.trim().startsWith(`| ${sid} `));
+              if (!line) return { ok: false, error: `摘要里没有 ${sid}` };
+              const cols = line.replace(/^\|/, '').replace(/\|$/, '').split('|').map((x) => x.trim());
+              return {
+                ok: true,
+                id: String(a.id),
+                content: `【摘要 ${sid}】\n类别: ${cols[1] || ''}\n来源: ${cols[2] || ''}\n\n${cols[3] || ''}`,
+              };
+            } catch {
+              return { ok: false, error: 'summaries/INDEX.md 读不到' };
+            }
+          }
+
           const id = safeNoteId(a.id);
-          if (!id) return { ok: false, error: 'get 需要合法的记忆 id：notes/ 下的单个 .md 文件名，或 categories/xxx.md' };
+          if (!id) return { ok: false, error: 'get 需要合法的记忆 id：notes/ 下的单个 .md 文件名、categories/xxx.md，或 summaries/s-xxx' };
 
           const fp = path.join(target.notes, id);
           let content;
@@ -2245,7 +2350,7 @@ ${content}
       try {
         const f = path.join(GLOBAL.root, 'summaries', 'INDEX.md');
         const rows = existsSync(f) ? summaryRows(readFileSync(f, 'utf8')).slice(-10) : [];
-        return rows.length ? `<summaries>\n摘要索引（cls：work/decision/problem/open；src：来源会话 ID）：\n${rows.join('\n')}\n</summaries>` : '';
+        return rows.length ? `<summaries>\n摘要索引（cls：work/decision/problem/open；src：来源会话 ID）：\n${rows.join('\n')}\n展开方式：memory get id="summaries/<s-xxx>" 取单条原文。\n</summaries>` : '';
       } catch { return ''; }
     },
   });

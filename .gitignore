@@ -1,6 +1,7 @@
 # Local runtime data and credentials (not part of the plugin).
 .dsh-memory/
 *.jsonl
+panel-data.json
 *.log
 *.bak
 *.tmp
